@@ -1,4 +1,4 @@
-use crate::pricing::{ModelRate, fmt_usd, fmt_usd_compact, lookup_rate};
+use crate::pricing::{ModelRate, lookup_rate};
 use crate::store::Dataset;
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Timelike};
 use serde::Serialize;
@@ -56,82 +56,6 @@ impl TimeRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Metric {
-    Cost,
-    Total,
-    NonCached,
-    Output,
-}
-
-impl Metric {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Cost => "Est. Cost ($)",
-            Self::Total => "Total Tokens",
-            Self::NonCached => "Uncached + Out",
-            Self::Output => "Output Only",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Cost => Self::Total,
-            Self::Total => Self::NonCached,
-            Self::NonCached => Self::Output,
-            Self::Output => Self::Cost,
-        }
-    }
-
-    /// Integer value for BarChart heights (micro-dollars for Cost, tokens for token metrics).
-    pub fn bar_value(self, t: &TokenTotals) -> u64 {
-        match self {
-            Self::Cost => (t.cost_usd * 1_000_000.0).round().max(0.0) as u64,
-            Self::Total => t.total_tokens(),
-            Self::NonCached => t.non_cached_tokens(),
-            Self::Output => t.output_tokens,
-        }
-    }
-
-    pub fn share_value(self, t: &TokenTotals) -> f64 {
-        match self {
-            Self::Cost => t.cost_usd,
-            Self::Total => t.total_tokens() as f64,
-            Self::NonCached => t.non_cached_tokens() as f64,
-            Self::Output => t.output_tokens as f64,
-        }
-    }
-
-    pub fn fmt_peak(self, t: &TokenTotals) -> String {
-        match self {
-            Self::Cost => fmt_usd(t.cost_usd),
-            Self::Total => fmt_tokens(t.total_tokens()),
-            Self::NonCached => fmt_tokens(t.non_cached_tokens()),
-            Self::Output => fmt_tokens(t.output_tokens),
-        }
-    }
-
-    pub fn fmt_bar_label(self, t: &TokenTotals) -> String {
-        match self {
-            Self::Cost => {
-                if t.cost_usd <= 0.0 {
-                    String::new()
-                } else {
-                    fmt_usd_compact(t.cost_usd)
-                }
-            }
-            _ => {
-                let v = self.bar_value(t);
-                if v == 0 {
-                    String::new()
-                } else {
-                    fmt_compact_bar_tokens(v)
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     Cost,
@@ -154,14 +78,19 @@ impl SortBy {
         }
     }
 
-    pub fn next(self) -> Self {
-        match self {
+    pub fn next(self, show_cost: bool) -> Self {
+        let candidate = match self {
             Self::Cost => Self::Total,
             Self::Total => Self::Uncached,
             Self::Uncached => Self::Cache,
             Self::Cache => Self::Output,
             Self::Output => Self::Calls,
             Self::Calls => Self::Cost,
+        };
+        if !show_cost && candidate == Self::Cost {
+            Self::Total
+        } else {
+            candidate
         }
     }
 }

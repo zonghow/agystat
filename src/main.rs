@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long)]
     no_quota: bool,
 
+    /// Hide estimated USD cost in TUI on startup (toggle anytime with `c`)
+    #[arg(long)]
+    no_cost: bool,
+
     /// List discovered Antigravity data roots and exit
     #[arg(long)]
     roots: bool,
@@ -160,6 +164,7 @@ fn main() {
         cache_path,
         refresh_secs: cli.refresh,
         fetch_quota: !cli.no_quota,
+        show_cost: !cli.no_cost,
     };
 
     if let Err(e) = run_tui(dataset, roots, batch.stats, cfg) {

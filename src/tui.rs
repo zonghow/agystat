@@ -3,8 +3,8 @@ use crate::pricing::{fmt_usd, fmt_usd_compact};
 use crate::quota::{QuotaSnapshot, QuotaState, fetch_quota_blocking};
 use crate::scanner::{ScanStats, scan_roots};
 use crate::stats::{
-    AggregatedReport, Metric, SortBy, TimeRange, aggregate, fmt_comma, fmt_local_time,
-    fmt_reset_countdown, fmt_tokens,
+    AggregatedReport, SortBy, TimeRange, aggregate, fmt_comma, fmt_compact_bar_tokens,
+    fmt_local_time, fmt_reset_countdown, fmt_tokens,
 };
 use crate::store::{Dataset, Store};
 use crossterm::event::{
@@ -85,6 +85,7 @@ pub struct TuiConfig {
     pub cache_path: Option<PathBuf>,
     pub refresh_secs: u64,
     pub fetch_quota: bool,
+    pub show_cost: bool,
 }
 
 #[derive(Debug, Default)]
@@ -94,11 +95,8 @@ struct HitZones {
     source_pill: Option<Rect>,
     quota_strip: Option<Rect>,
     tabs: Vec<(Rect, ActiveTab)>,
-    metric_pill: Option<Rect>,
+    cost_pill: Option<Rect>,
     sort_pill: Option<Rect>,
-    trend_box: Option<Rect>,
-    overview_models_box: Option<Rect>,
-    overview_projects_box: Option<Rect>,
     overview_source_rows: Vec<(Rect, String)>,
     active_table_rows: Option<Rect>,
     footer_help: Option<Rect>,
@@ -111,11 +109,8 @@ impl HitZones {
         self.source_pill = None;
         self.quota_strip = None;
         self.tabs.clear();
-        self.metric_pill = None;
+        self.cost_pill = None;
         self.sort_pill = None;
-        self.trend_box = None;
-        self.overview_models_box = None;
-        self.overview_projects_box = None;
         self.overview_source_rows.clear();
         self.active_table_rows = None;
         self.footer_help = None;
@@ -132,7 +127,7 @@ struct App {
     tab: ActiveTab,
     range: TimeRange,
     source_filter: Option<String>,
-    metric: Metric,
+    show_cost: bool,
     sort_by: SortBy,
 
     models_state: TableState,
@@ -152,8 +147,13 @@ impl App {
         range: TimeRange,
         source_filter: Option<String>,
         fetch_quota: bool,
+        show_cost: bool,
     ) -> Self {
-        let sort_by = SortBy::Cost;
+        let sort_by = if show_cost {
+            SortBy::Cost
+        } else {
+            SortBy::Total
+        };
         let report = aggregate(&dataset, range, source_filter.as_deref(), sort_by);
         let mut models_state = TableState::default();
         if !report.by_model.is_empty() {
@@ -177,7 +177,7 @@ impl App {
             tab: ActiveTab::Overview,
             range,
             source_filter,
-            metric: Metric::Cost,
+            show_cost,
             sort_by,
             models_state,
             projects_state,
@@ -185,6 +185,14 @@ impl App {
             last_new_data_at: None,
             status_toast: None,
             hits: HitZones::default(),
+        }
+    }
+
+    fn toggle_cost(&mut self) {
+        self.show_cost = !self.show_cost;
+        if !self.show_cost && self.sort_by == SortBy::Cost {
+            self.sort_by = SortBy::Total;
+            self.recompute();
         }
     }
 
@@ -391,6 +399,7 @@ pub fn run_tui(
         cfg.initial_range,
         cfg.initial_source,
         cfg.fetch_quota,
+        cfg.show_cost,
     );
 
     let result = run_event_loop(
@@ -541,9 +550,9 @@ fn handle_key(
             app.recompute();
         }
         KeyCode::Char('s') => app.cycle_source(),
-        KeyCode::Char('m') => app.metric = app.metric.next(),
+        KeyCode::Char('c') => app.toggle_cost(),
         KeyCode::Char('o') => {
-            app.sort_by = app.sort_by.next();
+            app.sort_by = app.sort_by.next(app.show_cost);
             app.recompute();
         }
         KeyCode::Char('r') => {
@@ -661,13 +670,13 @@ fn handle_mouse(
         }
     }
 
-    // 6. Tab bar Metric / Sort pills
-    if app.hits.metric_pill.is_some_and(|r| r.contains(pos)) {
-        app.metric = app.metric.next();
+    // 6. Tab bar Cost toggle / Sort pills
+    if app.hits.cost_pill.is_some_and(|r| r.contains(pos)) {
+        app.toggle_cost();
         return true;
     }
     if app.hits.sort_pill.is_some_and(|r| r.contains(pos)) {
-        app.sort_by = app.sort_by.next();
+        app.sort_by = app.sort_by.next(app.show_cost);
         app.recompute();
         return true;
     }
@@ -678,7 +687,8 @@ fn handle_mouse(
         return true;
     }
 
-    // 8. Overview interactive drill-downs & source toggle
+    // 8. Overview: click a Source row to toggle filtering that source
+    // (Deliberately do NOT bind whole chart/panel clicks so window-focus clicks never misfire)
     if app.tab == ActiveTab::Overview {
         for (rect, src) in &app.hits.overview_source_rows {
             if rect.contains(pos) {
@@ -691,18 +701,6 @@ fn handle_mouse(
                 app.recompute();
                 return true;
             }
-        }
-        if app.hits.trend_box.is_some_and(|r| r.contains(pos)) {
-            app.metric = app.metric.next();
-            return true;
-        }
-        if app.hits.overview_models_box.is_some_and(|r| r.contains(pos)) {
-            app.tab = ActiveTab::Models;
-            return true;
-        }
-        if app.hits.overview_projects_box.is_some_and(|r| r.contains(pos)) {
-            app.tab = ActiveTab::Projects;
-            return true;
         }
     }
 
@@ -751,7 +749,9 @@ fn render_ui(f: &mut Frame, app: &mut App) {
                 };
                 inner_rows + 2
             }
-            QuotaState::Loading | QuotaState::Error(_) => 3,
+            // Reserve steady height (2 groups + spacer + borders) so layout never jumps once quota arrives
+            QuotaState::Loading => if quota_spaced { 5 } else { 4 },
+            QuotaState::Error(_) => 3,
             QuotaState::Disabled => 0,
         }
     };
@@ -1101,17 +1101,6 @@ fn render_quota_groups(f: &mut Frame, area: Rect, snap: &QuotaSnapshot) {
 }
 
 fn render_kpi_cards(f: &mut Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-            Constraint::Ratio(1, 5),
-        ])
-        .split(area);
-
     let t = &app.report.totals;
     let avg_total = if t.calls > 0 {
         t.total_tokens() / t.calls
@@ -1137,98 +1126,157 @@ fn render_kpi_cards(f: &mut Frame, area: Rect, app: &App) {
         Color::Gray
     };
 
-    let cost_sub = if cols[0].width >= 27 {
-        format!(
-            "in {} · cr {} · out {}",
-            fmt_usd_compact(t.cost_input_usd),
-            fmt_usd_compact(t.cost_cache_usd),
-            fmt_usd_compact(t.cost_output_usd),
-        )
+    if app.show_cost {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Ratio(1, 5),
+                Constraint::Ratio(1, 5),
+                Constraint::Ratio(1, 5),
+                Constraint::Ratio(1, 5),
+                Constraint::Ratio(1, 5),
+            ])
+            .split(area);
+
+        let cost_sub = if cols[0].width >= 27 {
+            format!(
+                "in {} · cr {} · out {}",
+                fmt_usd_compact(t.cost_input_usd),
+                fmt_usd_compact(t.cost_cache_usd),
+                fmt_usd_compact(t.cost_output_usd),
+            )
+        } else {
+            format!(
+                "in {} · out {}",
+                fmt_usd_compact(t.cost_input_usd),
+                fmt_usd_compact(t.cost_output_usd),
+            )
+        };
+        let cost_title = if cols[0].width >= 19 {
+            "Est. Cost (USD)"
+        } else {
+            "Est. Cost $"
+        };
+        let uncached_title = if cols[2].width >= 18 {
+            "Uncached Input"
+        } else {
+            "Uncached In"
+        };
+        let output_title = if cols[4].width >= 17 {
+            "Output Tokens"
+        } else {
+            "Output"
+        };
+
+        render_kpi_card(
+            f,
+            cols[0],
+            cost_title,
+            fmt_usd(t.cost_usd),
+            Color::LightGreen,
+            cost_sub,
+            Color::Gray,
+        );
+        render_kpi_card(
+            f,
+            cols[1],
+            "Total Tokens",
+            fmt_tokens(t.total_tokens()),
+            Color::Cyan,
+            format!("{} calls · avg {}", fmt_comma(t.calls), fmt_tokens(avg_total)),
+            Color::Gray,
+        );
+        render_kpi_card(
+            f,
+            cols[2],
+            uncached_title,
+            fmt_tokens(t.input_tokens),
+            Color::Yellow,
+            format!(
+                "avg {}/call · {}",
+                fmt_tokens(avg_uncached),
+                fmt_usd_compact(t.cost_input_usd)
+            ),
+            Color::Gray,
+        );
+        render_kpi_card(
+            f,
+            cols[3],
+            "Cache Read",
+            fmt_tokens(t.cache_read_tokens),
+            Color::Green,
+            format!(
+                "{:.1}% hit · saved {}",
+                hit,
+                fmt_usd_compact(t.cache_saved_usd)
+            ),
+            hit_color,
+        );
+        render_kpi_card(
+            f,
+            cols[4],
+            output_title,
+            fmt_tokens(t.output_tokens),
+            Color::Magenta,
+            format!("avg {} · {} cmp", fmt_tokens(avg_output), t.compactions),
+            Color::Gray,
+        );
     } else {
-        format!(
-            "in {} · out {}",
-            fmt_usd_compact(t.cost_input_usd),
-            fmt_usd_compact(t.cost_output_usd),
-        )
-    };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+            ])
+            .split(area);
 
-    let cost_title = if cols[0].width >= 19 {
-        "Est. Cost (USD)"
-    } else {
-        "Est. Cost $"
-    };
-    let uncached_title = if cols[2].width >= 18 {
-        "Uncached Input"
-    } else {
-        "Uncached In"
-    };
-    let output_title = if cols[4].width >= 17 {
-        "Output Tokens"
-    } else {
-        "Output"
-    };
-
-    render_kpi_card(
-        f,
-        cols[0],
-        cost_title,
-        fmt_usd(t.cost_usd),
-        Color::LightGreen,
-        cost_sub,
-        Color::Gray,
-    );
-
-    render_kpi_card(
-        f,
-        cols[1],
-        "Total Tokens",
-        fmt_tokens(t.total_tokens()),
-        Color::Cyan,
-        format!("{} calls · avg {}", fmt_comma(t.calls), fmt_tokens(avg_total)),
-        Color::Gray,
-    );
-
-    render_kpi_card(
-        f,
-        cols[2],
-        uncached_title,
-        fmt_tokens(t.input_tokens),
-        Color::Yellow,
-        format!(
-            "avg {}/call · {}",
-            fmt_tokens(avg_uncached),
-            fmt_usd_compact(t.cost_input_usd)
-        ),
-        Color::Gray,
-    );
-
-    render_kpi_card(
-        f,
-        cols[3],
-        "Cache Read",
-        fmt_tokens(t.cache_read_tokens),
-        Color::Green,
-        format!(
-            "{:.1}% hit · saved {}",
-            hit,
-            fmt_usd_compact(t.cache_saved_usd)
-        ),
-        hit_color,
-    );
-
-    render_kpi_card(
-        f,
-        cols[4],
-        output_title,
-        fmt_tokens(t.output_tokens),
-        Color::Magenta,
-        format!(
-            "avg {} · {} cmp",
-            fmt_tokens(avg_output),
-            t.compactions
-        ),
-        Color::Gray,
-    );
+        render_kpi_card(
+            f,
+            cols[0],
+            "Total Tokens",
+            fmt_tokens(t.total_tokens()),
+            Color::Cyan,
+            format!("{} calls · avg {}/call", fmt_comma(t.calls), fmt_tokens(avg_total)),
+            Color::Gray,
+        );
+        render_kpi_card(
+            f,
+            cols[1],
+            "Uncached Input",
+            fmt_tokens(t.input_tokens),
+            Color::Yellow,
+            format!(
+                "avg {}/call · non-cache {}",
+                fmt_tokens(avg_uncached),
+                fmt_tokens(t.non_cached_tokens())
+            ),
+            Color::Gray,
+        );
+        render_kpi_card(
+            f,
+            cols[2],
+            "Cache Read",
+            fmt_tokens(t.cache_read_tokens),
+            Color::Green,
+            format!("Cache Hit: {:.1}%", hit),
+            hit_color,
+        );
+        render_kpi_card(
+            f,
+            cols[3],
+            "Output Tokens",
+            fmt_tokens(t.output_tokens),
+            Color::Magenta,
+            format!(
+                "avg {}/call · {} compactions",
+                fmt_tokens(avg_output),
+                t.compactions
+            ),
+            Color::Gray,
+        );
+    }
 }
 
 fn render_kpi_card(
@@ -1291,18 +1339,28 @@ fn render_tab_bar(f: &mut Frame, area: Rect, app: &mut App) {
         }
     }
 
-    let metric_part = format!("Metric: {} [m]", app.metric.label());
+    let cost_state_txt = if app.show_cost { "On" } else { "Off" };
+    let cost_part = format!("Cost: {cost_state_txt} [c]");
     let gap_part = "   ";
     let sort_part = format!("Sort: {} [o] ", app.sort_by.label());
-    let metric_w = metric_part.width() as u16;
+    let cost_w = cost_part.width() as u16;
     let gap_w = gap_part.width() as u16;
     let sort_w = sort_part.width() as u16;
-    let right_total_w = metric_w + gap_w + sort_w;
+    let right_total_w = cost_w + gap_w + sort_w;
 
     let right = Line::from(vec![
-        Span::styled("Metric: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(app.metric.label(), Style::default().fg(Color::Cyan)),
-        Span::styled(" [m]   Sort: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("Cost: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            cost_state_txt,
+            Style::default()
+                .fg(if app.show_cost {
+                    Color::LightGreen
+                } else {
+                    Color::DarkGray
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" [c]   Sort: ", Style::default().fg(Color::DarkGray)),
         Span::styled(app.sort_by.label(), Style::default().fg(Color::Yellow)),
         Span::styled(" [o] ", Style::default().fg(Color::DarkGray)),
     ]);
@@ -1311,7 +1369,7 @@ fn render_tab_bar(f: &mut Frame, area: Rect, app: &mut App) {
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(32),
-            Constraint::Length(right_total_w.max(44)),
+            Constraint::Length(right_total_w.max(36)),
         ])
         .split(area);
 
@@ -1324,8 +1382,8 @@ fn render_tab_bar(f: &mut Frame, area: Rect, app: &mut App) {
     let rx = split[1]
         .x
         .saturating_add(split[1].width.saturating_sub(right_total_w));
-    app.hits.metric_pill = Some(Rect::new(rx, split[1].y, metric_w, 1));
-    app.hits.sort_pill = Some(Rect::new(rx + metric_w + gap_w, split[1].y, sort_w, 1));
+    app.hits.cost_pill = Some(Rect::new(rx, split[1].y, cost_w, 1));
+    app.hits.sort_pill = Some(Rect::new(rx + cost_w + gap_w, split[1].y, sort_w, 1));
 
     f.render_widget(Paragraph::new(Line::from(left_spans)), split[0]);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), split[1]);
@@ -1337,7 +1395,6 @@ fn render_overview(f: &mut Frame, area: Rect, app: &mut App) {
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(area);
 
-    app.hits.trend_box = Some(rows[0]);
     render_trend_chart(f, rows[0], app);
 
     let bottom_cols = Layout::default()
@@ -1345,7 +1402,6 @@ fn render_overview(f: &mut Frame, area: Rect, app: &mut App) {
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(rows[1]);
 
-    app.hits.overview_models_box = Some(bottom_cols[0]);
     render_overview_models(f, bottom_cols[0], app);
 
     let right_rows = Layout::default()
@@ -1371,23 +1427,17 @@ fn render_overview(f: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     render_overview_sources(f, right_rows[0], app);
-
-    app.hits.overview_projects_box = Some(right_rows[1]);
     render_overview_projects(f, right_rows[1], app);
 }
 
 fn render_trend_chart(f: &mut Frame, area: Rect, app: &App) {
-    let peak_bucket = app
+    let max_val = app
         .report
         .trend
         .iter()
-        .max_by_key(|b| app.metric.bar_value(&b.totals));
-    let max_val = peak_bucket
-        .map(|b| app.metric.bar_value(&b.totals))
+        .map(|b| b.totals.total_tokens())
+        .max()
         .unwrap_or(0);
-    let peak_str = peak_bucket
-        .map(|b| app.metric.fmt_peak(&b.totals))
-        .unwrap_or_else(|| "0".to_string());
 
     let unit_label = if matches!(app.range, TimeRange::Today | TimeRange::Last24h) {
         "Hourly"
@@ -1395,10 +1445,9 @@ fn render_trend_chart(f: &mut Frame, area: Rect, app: &App) {
         "Daily"
     };
     let title = format!(
-        " {} Activity · {} (Peak: {}) ",
+        " {} Activity · Total Tokens (Peak: {}) ",
         unit_label,
-        app.metric.label(),
-        peak_str
+        fmt_tokens(max_val)
     );
 
     let block = Block::default()
@@ -1435,23 +1484,20 @@ fn render_trend_chart(f: &mut Frame, area: Rect, app: &App) {
     let start = total_buckets.saturating_sub(max_visible);
     let visible = &app.report.trend[start..];
 
-    let bar_color = match app.metric {
-        Metric::Cost => Color::LightGreen,
-        Metric::Total => Color::Cyan,
-        Metric::NonCached => Color::Yellow,
-        Metric::Output => Color::Magenta,
-    };
-
     let bars: Vec<Bar> = visible
         .iter()
         .map(|b| {
-            let v = app.metric.bar_value(&b.totals);
-            let txt = app.metric.fmt_bar_label(&b.totals);
+            let v = b.totals.total_tokens();
+            let txt = if v == 0 {
+                String::new()
+            } else {
+                fmt_compact_bar_tokens(v)
+            };
             Bar::default()
                 .value(v)
                 .label(Line::from(b.label.as_str()))
                 .text_value(txt)
-                .style(Style::default().fg(bar_color))
+                .style(Style::default().fg(Color::Cyan))
                 .value_style(
                     Style::default()
                         .fg(Color::White)
@@ -1471,35 +1517,59 @@ fn render_trend_chart(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_overview_models(f: &mut Frame, area: Rect, app: &App) {
-    let grand = app.metric.share_value(&app.report.totals).max(1e-9);
-    let header = Row::new([
-        "Model",
-        "Calls",
-        "Uncached",
-        "Cache",
-        "Output",
-        "Cost",
-        "Share",
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let grand = app.report.totals.total_tokens().max(1) as f64;
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let (header, widths): (Row, Vec<Constraint>) = if app.show_cost {
+        (
+            Row::new(["Model", "Calls", "Uncached", "Cache", "Output", "Cost", "Share"])
+                .style(header_style),
+            vec![
+                Constraint::Min(18),
+                Constraint::Length(6),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(12),
+            ],
+        )
+    } else {
+        (
+            Row::new(["Model", "Calls", "Uncached", "Cache", "Output", "Hit%", "Share"])
+                .style(header_style),
+            vec![
+                Constraint::Min(18),
+                Constraint::Length(6),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Length(13),
+            ],
+        )
+    };
 
     let rows: Vec<Row> = app
         .report
         .by_model
         .iter()
         .map(|m| {
-            let v = app.metric.share_value(&m.totals);
-            let frac = (v / grand).clamp(0.0, 1.0);
+            let frac = (m.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
             let color = model_color(&m.model);
-            let cost_txt = if m.rate.is_some() {
-                fmt_usd(m.totals.cost_usd)
+            let col6 = if app.show_cost {
+                let cost_txt = if m.rate.is_some() {
+                    fmt_usd(m.totals.cost_usd)
+                } else {
+                    "-".to_string()
+                };
+                Cell::from(Span::styled(cost_txt, Style::default().fg(Color::LightGreen)))
             } else {
-                "-".to_string()
+                Cell::from(format!("{:.0}%", m.totals.cache_hit_pct()))
             };
+            let bar_w = if app.show_cost { 5 } else { 6 };
             Row::new([
                 Cell::from(Span::styled(
                     truncate_display(&m.model, 24),
@@ -1509,26 +1579,13 @@ fn render_overview_models(f: &mut Frame, area: Rect, app: &App) {
                 Cell::from(fmt_tokens(m.totals.input_tokens)),
                 Cell::from(fmt_tokens(m.totals.cache_read_tokens)),
                 Cell::from(fmt_tokens(m.totals.output_tokens)),
-                Cell::from(Span::styled(cost_txt, Style::default().fg(Color::LightGreen))),
-                Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 5), frac * 100.0)),
+                col6,
+                Cell::from(format!("{} {:>4.1}%", mini_bar(frac, bar_w), frac * 100.0)),
             ])
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Min(18),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(12),
-        ],
-    )
-    .header(header)
-    .block(
+    let table = Table::new(rows, widths).header(header).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -1542,50 +1599,75 @@ fn render_overview_models(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_overview_sources(f: &mut Frame, area: Rect, app: &App) {
-    let grand = app.metric.share_value(&app.report.totals).max(1e-9);
-    let header = Row::new(["Source", "Calls", "Total", "Cost", "Share"]).style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let grand = app.report.totals.total_tokens().max(1) as f64;
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let (header, widths): (Row, Vec<Constraint>) = if app.show_cost {
+        (
+            Row::new(["Source", "Calls", "Total", "Cost", "Share"]).style(header_style),
+            vec![
+                Constraint::Min(11),
+                Constraint::Length(6),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(12),
+            ],
+        )
+    } else {
+        (
+            Row::new(["Source", "Calls", "Uncached", "Total", "Share"]).style(header_style),
+            vec![
+                Constraint::Min(11),
+                Constraint::Length(6),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(13),
+            ],
+        )
+    };
 
     let rows: Vec<Row> = app
         .report
         .by_source
         .iter()
         .map(|s| {
-            let v = app.metric.share_value(&s.totals);
-            let frac = (v / grand).clamp(0.0, 1.0);
-            Row::new([
-                Cell::from(Span::styled(
-                    s.source.clone(),
-                    Style::default()
-                        .fg(source_color(&s.source))
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(fmt_comma(s.totals.calls)),
-                Cell::from(fmt_tokens(s.totals.total_tokens())),
-                Cell::from(Span::styled(
-                    fmt_usd(s.totals.cost_usd),
-                    Style::default().fg(Color::LightGreen),
-                )),
-                Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 5), frac * 100.0)),
-            ])
+            let frac = (s.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+            if app.show_cost {
+                Row::new([
+                    Cell::from(Span::styled(
+                        s.source.clone(),
+                        Style::default()
+                            .fg(source_color(&s.source))
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(fmt_comma(s.totals.calls)),
+                    Cell::from(fmt_tokens(s.totals.total_tokens())),
+                    Cell::from(Span::styled(
+                        fmt_usd(s.totals.cost_usd),
+                        Style::default().fg(Color::LightGreen),
+                    )),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 5), frac * 100.0)),
+                ])
+            } else {
+                Row::new([
+                    Cell::from(Span::styled(
+                        s.source.clone(),
+                        Style::default()
+                            .fg(source_color(&s.source))
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(fmt_comma(s.totals.calls)),
+                    Cell::from(fmt_tokens(s.totals.input_tokens)),
+                    Cell::from(fmt_tokens(s.totals.total_tokens())),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 6), frac * 100.0)),
+                ])
+            }
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Min(11),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(12),
-        ],
-    )
-    .header(header)
-    .block(
+    let table = Table::new(rows, widths).header(header).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -1599,45 +1681,65 @@ fn render_overview_sources(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_overview_projects(f: &mut Frame, area: Rect, app: &App) {
-    let grand = app.metric.share_value(&app.report.totals).max(1e-9);
-    let header = Row::new(["Project", "Calls", "Total", "Cost", "Share"]).style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let grand = app.report.totals.total_tokens().max(1) as f64;
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let (header, widths): (Row, Vec<Constraint>) = if app.show_cost {
+        (
+            Row::new(["Project", "Calls", "Total", "Cost", "Share"]).style(header_style),
+            vec![
+                Constraint::Min(12),
+                Constraint::Length(6),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(12),
+            ],
+        )
+    } else {
+        (
+            Row::new(["Project", "Calls", "Uncached", "Total", "Share"]).style(header_style),
+            vec![
+                Constraint::Min(12),
+                Constraint::Length(6),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(13),
+            ],
+        )
+    };
 
     let rows: Vec<Row> = app
         .report
         .by_project
         .iter()
         .map(|p| {
-            let v = app.metric.share_value(&p.totals);
-            let frac = (v / grand).clamp(0.0, 1.0);
-            Row::new([
-                Cell::from(truncate_display(&p.project, 20)),
-                Cell::from(fmt_comma(p.totals.calls)),
-                Cell::from(fmt_tokens(p.totals.total_tokens())),
-                Cell::from(Span::styled(
-                    fmt_usd(p.totals.cost_usd),
-                    Style::default().fg(Color::LightGreen),
-                )),
-                Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 5), frac * 100.0)),
-            ])
+            let frac = (p.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+            if app.show_cost {
+                Row::new([
+                    Cell::from(truncate_display(&p.project, 20)),
+                    Cell::from(fmt_comma(p.totals.calls)),
+                    Cell::from(fmt_tokens(p.totals.total_tokens())),
+                    Cell::from(Span::styled(
+                        fmt_usd(p.totals.cost_usd),
+                        Style::default().fg(Color::LightGreen),
+                    )),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 5), frac * 100.0)),
+                ])
+            } else {
+                Row::new([
+                    Cell::from(truncate_display(&p.project, 20)),
+                    Cell::from(fmt_comma(p.totals.calls)),
+                    Cell::from(fmt_tokens(p.totals.input_tokens)),
+                    Cell::from(fmt_tokens(p.totals.total_tokens())),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 6), frac * 100.0)),
+                ])
+            }
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Min(12),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(12),
-        ],
-    )
-    .header(header)
-    .block(
+    let table = Table::new(rows, widths).header(header).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray))
@@ -1651,69 +1753,26 @@ fn render_overview_projects(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_models_tab(f: &mut Frame, area: Rect, app: &mut App) {
-    let grand = app.metric.share_value(&app.report.totals).max(1e-9);
-    let header = Row::new([
-        "Model",
-        "Calls",
-        "Uncached",
-        "Cache",
-        "Output",
-        "Total",
-        "Hit%",
-        "$/1M (I/C/O)",
-        "Cost",
-        "Share",
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let grand = app.report.totals.total_tokens().max(1) as f64;
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
 
-    let rows: Vec<Row> = app
-        .report
-        .by_model
-        .iter()
-        .map(|m| {
-            let v = app.metric.share_value(&m.totals);
-            let frac = (v / grand).clamp(0.0, 1.0);
-            let rate_str = m
-                .rate
-                .map(|r| r.short_label())
-                .unwrap_or_else(|| "unpriced".to_string());
-            let cost_str = if m.rate.is_some() {
-                fmt_usd(m.totals.cost_usd)
-            } else {
-                "-".to_string()
-            };
-            Row::new([
-                Cell::from(Span::styled(
-                    m.model.clone(),
-                    Style::default()
-                        .fg(model_color(&m.model))
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(fmt_comma(m.totals.calls)),
-                Cell::from(fmt_tokens(m.totals.input_tokens)),
-                Cell::from(fmt_tokens(m.totals.cache_read_tokens)),
-                Cell::from(fmt_tokens(m.totals.output_tokens)),
-                Cell::from(fmt_tokens(m.totals.total_tokens())),
-                Cell::from(format!("{:.0}%", m.totals.cache_hit_pct())),
-                Cell::from(Span::styled(rate_str, Style::default().fg(Color::DarkGray))),
-                Cell::from(Span::styled(
-                    cost_str,
-                    Style::default()
-                        .fg(Color::LightGreen)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(format!("{} {:>5.1}%", mini_bar(frac, 8), frac * 100.0)),
-            ])
-        })
-        .collect();
-
-    let table = Table::new(
-        rows,
-        [
+    let (header, widths, rows): (Row, Vec<Constraint>, Vec<Row>) = if app.show_cost {
+        let header = Row::new([
+            "Model",
+            "Calls",
+            "Uncached",
+            "Cache",
+            "Output",
+            "Total",
+            "Hit%",
+            "$/1M (I/C/O)",
+            "Cost",
+            "Share",
+        ])
+        .style(header_style);
+        let widths = vec![
             Constraint::Min(22),
             Constraint::Length(6),
             Constraint::Length(9),
@@ -1724,28 +1783,137 @@ fn render_models_tab(f: &mut Frame, area: Rect, app: &mut App) {
             Constraint::Length(13),
             Constraint::Length(9),
             Constraint::Length(16),
-        ],
-    )
-    .header(header)
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(
-                    " Models ({}) · Official API Est. · Sort: {} [o] ",
-                    app.report.by_model.len(),
-                    app.sort_by.label()
-                ),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-    );
+        ];
+        let rows = app
+            .report
+            .by_model
+            .iter()
+            .map(|m| {
+                let frac = (m.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+                let rate_str = m
+                    .rate
+                    .map(|r| r.short_label())
+                    .unwrap_or_else(|| "unpriced".to_string());
+                let cost_str = if m.rate.is_some() {
+                    fmt_usd(m.totals.cost_usd)
+                } else {
+                    "-".to_string()
+                };
+                Row::new([
+                    Cell::from(Span::styled(
+                        m.model.clone(),
+                        Style::default()
+                            .fg(model_color(&m.model))
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(fmt_comma(m.totals.calls)),
+                    Cell::from(fmt_tokens(m.totals.input_tokens)),
+                    Cell::from(fmt_tokens(m.totals.cache_read_tokens)),
+                    Cell::from(fmt_tokens(m.totals.output_tokens)),
+                    Cell::from(fmt_tokens(m.totals.total_tokens())),
+                    Cell::from(format!("{:.0}%", m.totals.cache_hit_pct())),
+                    Cell::from(Span::styled(rate_str, Style::default().fg(Color::DarkGray))),
+                    Cell::from(Span::styled(
+                        cost_str,
+                        Style::default()
+                            .fg(Color::LightGreen)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(format!("{} {:>5.1}%", mini_bar(frac, 8), frac * 100.0)),
+                ])
+            })
+            .collect();
+        (header, widths, rows)
+    } else {
+        let header = Row::new([
+            "Model",
+            "Calls",
+            "Compact",
+            "Uncached In",
+            "Cache Read",
+            "Output",
+            "Total",
+            "Avg/Call",
+            "Cache%",
+            "Share",
+        ])
+        .style(header_style);
+        let widths = vec![
+            Constraint::Min(24),
+            Constraint::Length(7),
+            Constraint::Length(8),
+            Constraint::Length(12),
+            Constraint::Length(11),
+            Constraint::Length(9),
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Length(7),
+            Constraint::Length(18),
+        ];
+        let rows = app
+            .report
+            .by_model
+            .iter()
+            .map(|m| {
+                let frac = (m.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+                let avg = if m.totals.calls > 0 {
+                    m.totals.total_tokens() / m.totals.calls
+                } else {
+                    0
+                };
+                Row::new([
+                    Cell::from(Span::styled(
+                        m.model.clone(),
+                        Style::default()
+                            .fg(model_color(&m.model))
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(fmt_comma(m.totals.calls)),
+                    Cell::from(m.totals.compactions.to_string()),
+                    Cell::from(fmt_tokens(m.totals.input_tokens)),
+                    Cell::from(fmt_tokens(m.totals.cache_read_tokens)),
+                    Cell::from(fmt_tokens(m.totals.output_tokens)),
+                    Cell::from(fmt_tokens(m.totals.total_tokens())),
+                    Cell::from(fmt_tokens(avg)),
+                    Cell::from(format!("{:.1}%", m.totals.cache_hit_pct())),
+                    Cell::from(format!("{} {:>5.1}%", mini_bar(frac, 10), frac * 100.0)),
+                ])
+            })
+            .collect();
+        (header, widths, rows)
+    };
+
+    let title = if app.show_cost {
+        format!(
+            " Models ({}) · Official API Est. · Sort: {} [o] ",
+            app.report.by_model.len(),
+            app.sort_by.label()
+        )
+    } else {
+        format!(
+            " Models ({}) · Sort: {} [o] ",
+            app.report.by_model.len(),
+            app.sort_by.label()
+        )
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+        );
 
     if area.height > 3 && area.width > 2 {
         app.hits.active_table_rows = Some(Rect::new(
@@ -1760,60 +1928,27 @@ fn render_models_tab(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn render_projects_tab(f: &mut Frame, area: Rect, app: &mut App) {
-    let grand = app.metric.share_value(&app.report.totals).max(1e-9);
-    let header = Row::new([
-        "Project",
-        "Sources",
-        "Calls",
-        "Uncached",
-        "Cache",
-        "Output",
-        "Total",
-        "Hit%",
-        "Cost",
-        "Share",
-        "Last Active",
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let grand = app.report.totals.total_tokens().max(1) as f64;
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
 
-    let rows: Vec<Row> = app
-        .report
-        .by_project
-        .iter()
-        .map(|p| {
-            let v = app.metric.share_value(&p.totals);
-            let frac = (v / grand).clamp(0.0, 1.0);
-            Row::new([
-                Cell::from(Span::styled(
-                    truncate_display(&p.project, 22),
-                    Style::default().add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(truncate_display(&p.sources.join(","), 16)),
-                Cell::from(fmt_comma(p.totals.calls)),
-                Cell::from(fmt_tokens(p.totals.input_tokens)),
-                Cell::from(fmt_tokens(p.totals.cache_read_tokens)),
-                Cell::from(fmt_tokens(p.totals.output_tokens)),
-                Cell::from(fmt_tokens(p.totals.total_tokens())),
-                Cell::from(format!("{:.0}%", p.totals.cache_hit_pct())),
-                Cell::from(Span::styled(
-                    fmt_usd(p.totals.cost_usd),
-                    Style::default()
-                        .fg(Color::LightGreen)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 6), frac * 100.0)),
-                Cell::from(fmt_local_time(p.last_ts)),
-            ])
-        })
-        .collect();
-
-    let table = Table::new(
-        rows,
-        [
+    let (header, widths, rows): (Row, Vec<Constraint>, Vec<Row>) = if app.show_cost {
+        let header = Row::new([
+            "Project",
+            "Sources",
+            "Calls",
+            "Uncached",
+            "Cache",
+            "Output",
+            "Total",
+            "Hit%",
+            "Cost",
+            "Share",
+            "Last Active",
+        ])
+        .style(header_style);
+        let widths = vec![
             Constraint::Min(16),
             Constraint::Length(17),
             Constraint::Length(6),
@@ -1825,28 +1960,110 @@ fn render_projects_tab(f: &mut Frame, area: Rect, app: &mut App) {
             Constraint::Length(8),
             Constraint::Length(13),
             Constraint::Length(11),
-        ],
-    )
-    .header(header)
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                format!(
-                    " Projects ({}) · Sort: {} [o] ",
-                    app.report.by_project.len(),
-                    app.sort_by.label()
-                ),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-    );
+        ];
+        let rows = app
+            .report
+            .by_project
+            .iter()
+            .map(|p| {
+                let frac = (p.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+                Row::new([
+                    Cell::from(Span::styled(
+                        truncate_display(&p.project, 22),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(truncate_display(&p.sources.join(","), 16)),
+                    Cell::from(fmt_comma(p.totals.calls)),
+                    Cell::from(fmt_tokens(p.totals.input_tokens)),
+                    Cell::from(fmt_tokens(p.totals.cache_read_tokens)),
+                    Cell::from(fmt_tokens(p.totals.output_tokens)),
+                    Cell::from(fmt_tokens(p.totals.total_tokens())),
+                    Cell::from(format!("{:.0}%", p.totals.cache_hit_pct())),
+                    Cell::from(Span::styled(
+                        fmt_usd(p.totals.cost_usd),
+                        Style::default()
+                            .fg(Color::LightGreen)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 6), frac * 100.0)),
+                    Cell::from(fmt_local_time(p.last_ts)),
+                ])
+            })
+            .collect();
+        (header, widths, rows)
+    } else {
+        let header = Row::new([
+            "Project",
+            "Sources",
+            "Calls",
+            "Uncached",
+            "Cache",
+            "Output",
+            "Total",
+            "Hit%",
+            "Share",
+            "Last Active",
+        ])
+        .style(header_style);
+        let widths = vec![
+            Constraint::Min(18),
+            Constraint::Length(19),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(9),
+            Constraint::Length(8),
+            Constraint::Length(9),
+            Constraint::Length(5),
+            Constraint::Length(15),
+            Constraint::Length(11),
+        ];
+        let rows = app
+            .report
+            .by_project
+            .iter()
+            .map(|p| {
+                let frac = (p.totals.total_tokens() as f64 / grand).clamp(0.0, 1.0);
+                Row::new([
+                    Cell::from(Span::styled(
+                        truncate_display(&p.project, 24),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )),
+                    Cell::from(truncate_display(&p.sources.join(","), 18)),
+                    Cell::from(fmt_comma(p.totals.calls)),
+                    Cell::from(fmt_tokens(p.totals.input_tokens)),
+                    Cell::from(fmt_tokens(p.totals.cache_read_tokens)),
+                    Cell::from(fmt_tokens(p.totals.output_tokens)),
+                    Cell::from(fmt_tokens(p.totals.total_tokens())),
+                    Cell::from(format!("{:.0}%", p.totals.cache_hit_pct())),
+                    Cell::from(format!("{} {:>4.1}%", mini_bar(frac, 8), frac * 100.0)),
+                    Cell::from(fmt_local_time(p.last_ts)),
+                ])
+            })
+            .collect();
+        (header, widths, rows)
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(Span::styled(
+                    format!(
+                        " Projects ({}) · Sort: {} [o] ",
+                        app.report.by_project.len(),
+                        app.sort_by.label()
+                    ),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+        );
 
     if area.height > 3 && area.width > 2 {
         app.hits.active_table_rows = Some(Rect::new(
@@ -1881,10 +2098,10 @@ fn render_help_modal(f: &mut Frame, area: Rect, roots: &[DataRoot], scan: &ScanS
         Line::raw("  Tab / ← → / h l  Switch view (Overview / Models / Projects)"),
         Line::raw("  j k / ↑ ↓        Navigate table rows (in Models / Projects)"),
         Line::raw("  s                Cycle source filter (All / t3code / agy-cli / ...)"),
-        Line::raw("  m                Cycle chart metric (Est. Cost / Total / Uncached+Out / Output)"),
+        Line::raw("  c                Toggle USD cost display (On / Off)"),
         Line::raw("  o                Cycle table sort order (Cost/Total/Uncached/Cache/Out/Calls)"),
         Line::raw("  r / u            Force local incremental scan / Refresh agy account quota"),
-        Line::raw("  Mouse            Click range/tabs/source/metric/sort/quota/panels; wheel scrolls tables"),
+        Line::raw("  Mouse            Click range/tabs/source/cost/sort/quota; wheel scrolls tables"),
         Line::raw("  q / Ctrl-C       Quit"),
         Line::raw(""),
         Line::from(Span::styled(
@@ -1934,7 +2151,7 @@ fn render_footer(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let hint = " 1-5:Range  Tab:Views  s:Source  m:Metric  o:Sort  r:Scan  u:Quota  Mouse:Click/Scroll  ?:Help  q:Quit";
+    let hint = " 1-5:Range  Tab:Views  s:Source  c:Cost  o:Sort  r:Scan  u:Quota  Mouse:Click/Scroll  ?:Help  q:Quit";
     if let Some(help_idx) = hint.find("?:Help") {
         app.hits.footer_help = Some(Rect::new(area.x + help_idx as u16, area.y, 6, 1));
     }

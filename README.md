@@ -41,6 +41,7 @@ agystat --json -r 7d       # Structured JSON report
 agystat --roots            # List all discovered agy data roots
 agystat --bench            # Run cold & warm scan benchmark
 agystat --no-quota         # Disable background `agy usage --json` polling
+agystat --no-cost          # Hide USD cost columns/card on startup (toggle with `c`)
 ```
 
 ## TUI Controls
@@ -50,7 +51,7 @@ agystat --no-quota         # Disable background `agy usage --json` polling
 | `1`–`5` / `[` `]` / Click range | Switch time range (`Today` / `24h` / `7d` / `30d` / `All`) |
 | `Tab` / `←` `→` / `h` `l` / Click tab | Switch view (`Overview` / `Models` / `Projects`) |
 | `s` / Click `Src` (right-click resets) | Cycle source filter (or click a Source row in Overview) |
-| `m` / Click `Metric` or Trend chart | Cycle metric (`Est. Cost ($)` / `Total Tokens` / `Uncached+Out` / `Output`) |
+| `c` / Click `Cost` | Toggle USD cost display (`On` / `Off`) |
 | `o` / Click `Sort` | Cycle sort (`Cost` / `Total` / `Uncached` / `Cache` / `Output` / `Calls`) |
 | `j` `k` / `↑` `↓` / Mouse wheel / Click | Navigate table rows |
 | `r` / Click `● LIVE` | Force local incremental scan |

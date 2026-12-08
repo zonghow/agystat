@@ -1,6 +1,6 @@
 [package]
 name = "agystat"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Ultra-fast local Antigravity (agy) token usage, USD cost & account quota TUI dashboard"
 license = "MIT"

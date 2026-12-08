@@ -1,6 +1,6 @@
 {
   "name": "agystat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ultra-fast local Antigravity (agy) token usage, USD cost & account quota TUI dashboard",
   "license": "MIT",
   "repository": {
@@ -33,10 +33,10 @@
     "node": ">=16"
   },
   "optionalDependencies": {
-    "@zonghao/agystat-darwin-arm64": "0.1.0",
-    "@zonghao/agystat-darwin-x64": "0.1.0",
-    "@zonghao/agystat-linux-x64": "0.1.0",
-    "@zonghao/agystat-linux-arm64": "0.1.0",
-    "@zonghao/agystat-win32-x64": "0.1.0"
+    "@zonghao/agystat-darwin-arm64": "0.1.1",
+    "@zonghao/agystat-darwin-x64": "0.1.1",
+    "@zonghao/agystat-linux-x64": "0.1.1",
+    "@zonghao/agystat-linux-arm64": "0.1.1",
+    "@zonghao/agystat-win32-x64": "0.1.1"
   }
 }
