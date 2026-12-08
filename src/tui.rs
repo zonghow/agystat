@@ -7,9 +7,11 @@ use crate::stats::{
     fmt_local_time, fmt_reset_countdown, fmt_tokens,
 };
 use crate::store::{Dataset, Store};
+#[cfg(not(unix))]
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -283,6 +285,31 @@ fn move_table_state(state: &mut TableState, len: usize, delta: isize) {
     state.select(Some(next));
 }
 
+/// Enable click & scroll-wheel mouse reporting (VT200 + SGR extended coords),
+/// deliberately omitting `?1003h` (any-event hover motion) and `?1002h` (drag)
+/// so cursor movement over an unfocused window never floods SSH with motion sequences.
+#[cfg(unix)]
+fn enable_mouse_clicks(w: &mut impl io::Write) -> io::Result<()> {
+    w.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+    w.flush()
+}
+
+#[cfg(unix)]
+fn disable_mouse_clicks(w: &mut impl io::Write) -> io::Result<()> {
+    w.write_all(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l")?;
+    w.flush()
+}
+
+#[cfg(not(unix))]
+fn enable_mouse_clicks(w: &mut impl io::Write) -> io::Result<()> {
+    execute!(w, EnableMouseCapture)
+}
+
+#[cfg(not(unix))]
+fn disable_mouse_clicks(w: &mut impl io::Write) -> io::Result<()> {
+    execute!(w, DisableMouseCapture)
+}
+
 pub fn run_tui(
     initial_dataset: Dataset,
     initial_roots: Vec<DataRoot>,
@@ -292,13 +319,16 @@ pub fn run_tui(
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let mut out = io::stdout();
+        let _ = disable_mouse_clicks(&mut out);
+        let _ = execute!(out, LeaveAlternateScreen);
         orig_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen)?;
+    enable_mouse_clicks(&mut stdout)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -412,11 +442,8 @@ pub fn run_tui(
     );
 
     let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    );
+    let _ = disable_mouse_clicks(terminal.backend_mut());
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
     result
@@ -504,6 +531,15 @@ fn handle_key(
 ) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
+    }
+
+    // Ignore Ctrl/Alt-modified keys so stray escape sequences (e.g. ESC ] parsed as Alt+])
+    // can never trigger single-character navigation or range shortcuts.
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return false;
     }
 
     if app.show_help {
@@ -2241,4 +2277,67 @@ fn truncate_display(s: &str, max_width: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        App::new(
+            Dataset::default(),
+            Vec::new(),
+            ScanStats::default(),
+            TimeRange::All,
+            None,
+            false,
+            true,
+        )
+    }
+
+    #[test]
+    fn handle_key_ignores_alt_and_ctrl_modified_shortcuts() {
+        let mut app = test_app();
+        let (scan_tx, _scan_rx) = mpsc::channel();
+        let (quota_tx, _quota_rx) = mpsc::channel();
+
+        // Alt+] (how crossterm parses ESC ]) and Alt+3 / Ctrl+3 must NOT mutate range
+        for (code, mods) in [
+            (KeyCode::Char(']'), KeyModifiers::ALT),
+            (KeyCode::Char('['), KeyModifiers::ALT),
+            (KeyCode::Char('3'), KeyModifiers::ALT),
+            (KeyCode::Char('3'), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::ALT),
+            (KeyCode::Char('q'), KeyModifiers::ALT),
+        ] {
+            let quit = handle_key(
+                &mut app,
+                KeyEvent::new(code, mods),
+                &scan_tx,
+                &quota_tx,
+                false,
+            );
+            assert!(!quit);
+            assert_eq!(app.range, TimeRange::All);
+            assert!(app.show_cost);
+        }
+
+        // Plain '3' and Ctrl+C still work as expected
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            &scan_tx,
+            &quota_tx,
+            false,
+        ));
+        assert_eq!(app.range, TimeRange::Last7d);
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &scan_tx,
+            &quota_tx,
+            false,
+        ));
+    }
 }

@@ -1,5 +1,9 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -51,11 +55,39 @@ struct AgyQuotaData {
 
 pub fn fetch_quota_blocking() -> Result<QuotaSnapshot, String> {
     let t0 = Instant::now();
-    let output = Command::new("agy")
-        .args(["usage", "--json"])
+    let mut cmd = Command::new("agy");
+    cmd.args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Prevent `agy` from probing terminal capabilities (OSC 11 / DA / XTVERSION),
+        // whose responses would otherwise be read by agystat's TUI event loop as phantom keypresses.
+        .env("TERM", "dumb")
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .env_remove("COLORTERM")
+        .env_remove("LC_TERMINAL")
+        .env_remove("LC_TERMINAL_VERSION")
+        .env_remove("ITERM_SESSION_ID");
+
+    // Detach from the parent's controlling terminal (/dev/tty) at the OS level so the child
+    // can never write escape queries to our TTY or alter termios, even if TERM=dumb is ignored.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
+    // Detach from the parent console on Windows (CREATE_NO_WINDOW) while keeping pipes intact.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run `agy usage`: {e}"))?;
 
