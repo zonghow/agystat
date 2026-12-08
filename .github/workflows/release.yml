@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0), defaults to Cargo.toml version"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: agystat
+            musl: true
+          - id: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: agystat
+            musl: true
+          - id: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bin: agystat
+            musl: false
+          - id: darwin-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            bin: agystat
+            musl: false
+          - id: win32-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: agystat.exe
+            musl: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools (Linux static binary)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p dist-bin
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist-bin/${{ matrix.bin }}
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agystat-${{ matrix.id }}
+          path: dist-bin/${{ matrix.bin }}
+
+  publish:
+    name: Publish GitHub Release & npm
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            V="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            V="${GITHUB_REF#refs/tags/v}"
+          else
+            V=$(grep '^version = ' Cargo.toml | head -n 1 | cut -d'"' -f2)
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          for dir in artifacts/agystat-*; do
+            name=$(basename "$dir")
+            if [[ "$name" == *win32* ]]; then
+              (cd "$dir" && zip -q "../../release-assets/${name}.zip" agystat.exe)
+            else
+              chmod +x "$dir/agystat"
+              tar -C "$dir" -czf "release-assets/${name}.tar.gz" agystat
+            fi
+          done
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.ver.outputs.tag }}" release-assets/* \
+            --title "agystat ${{ steps.ver.outputs.tag }}" \
+            --generate-notes \
+            || gh release upload "${{ steps.ver.outputs.tag }}" release-assets/* --clobber
+
+      - name: Stage npm packages
+        run: node scripts/stage-npm.mjs "${{ steps.ver.outputs.version }}" artifacts
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npm publish."
+            exit 0
+          fi
+          for pkgdir in dist/npm/pkg-*; do
+            echo "Publishing $pkgdir ..."
+            (cd "$pkgdir" && npm publish --access public)
+          done
+          echo "Publishing dist/npm/agystat ..."
+          (cd dist/npm/agystat && npm publish --access public)
