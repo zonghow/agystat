@@ -34,12 +34,12 @@ jobs:
             bin: agystat
             musl: true
           - id: darwin-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bin: agystat
             musl: false
           - id: darwin-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             bin: agystat
             musl: false
@@ -70,6 +70,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             export RUSTFLAGS="-C target-feature=+crt-static"
