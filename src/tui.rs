@@ -1084,10 +1084,12 @@ fn render_quota_groups(f: &mut Frame, area: Rect, snap: &QuotaSnapshot) {
             };
             let wlabel = if b.window == "5h" { "5h    " } else { "Weekly" };
             let reset = fmt_reset_countdown(&b.reset_time);
-            let reset_txt = if reset.is_empty() {
-                String::new()
-            } else {
+            let reset_txt = if !reset.is_empty() {
                 format!(" ({reset})")
+            } else if b.remaining_fraction >= 0.9995 {
+                " (full)".to_string()
+            } else {
+                String::new()
             };
             let sep_txt = if bi > 0 { "│ " } else { "" };
 

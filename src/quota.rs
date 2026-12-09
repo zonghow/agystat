@@ -7,18 +7,33 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaBucket {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub window: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub remaining_fraction: f64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reset_time: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaGroup {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub buckets: Vec<QuotaBucket>,
 }
 
@@ -49,8 +64,18 @@ struct AgyCommand {
 
 #[derive(Debug, Deserialize)]
 struct AgyQuotaData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     groups: Vec<QuotaGroup>,
+}
+
+fn parse_quota_groups(bytes: &[u8]) -> Result<Vec<QuotaGroup>, String> {
+    let env: AgyUsageEnvelope =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid quota JSON: {e}"))?;
+    Ok(env
+        .command
+        .and_then(|c| c.data)
+        .map(|d| d.groups)
+        .unwrap_or_default())
 }
 
 pub fn fetch_quota_blocking() -> Result<QuotaSnapshot, String> {
@@ -101,13 +126,7 @@ pub fn fetch_quota_blocking() -> Result<QuotaSnapshot, String> {
         });
     }
 
-    let env: AgyUsageEnvelope = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid quota JSON: {e}"))?;
-    let groups = env
-        .command
-        .and_then(|c| c.data)
-        .map(|d| d.groups)
-        .unwrap_or_default();
+    let groups = parse_quota_groups(&output.stdout)?;
 
     Ok(QuotaSnapshot {
         groups,
@@ -122,5 +141,43 @@ fn truncate_err(s: &str) -> String {
         format!("{}...", &first_line[..80])
     } else {
         first_line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_quota_allows_missing_or_null_reset_time() {
+        let payload = br#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.66,"reset_time":"2026-12-13T04:21:18Z"},
+                                {"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":1,"reset_time":null}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let groups = parse_quota_groups(payload).expect("should parse quota payload");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].buckets[1].reset_time, "");
+        assert_eq!(groups[1].buckets[0].remaining_fraction, 1.0);
+        assert_eq!(groups[1].buckets[0].reset_time, "");
     }
 }

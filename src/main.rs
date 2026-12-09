@@ -257,11 +257,19 @@ fn print_summary(report: &stats::AggregatedReport, scan: &scanner::ScanStats, wi
                 for g in &snap.groups {
                     println!("  {}:", g.name);
                     for b in &g.buckets {
+                        let reset = stats::fmt_reset_countdown(&b.reset_time);
+                        let reset_txt = if !reset.is_empty() {
+                            format!(" ({reset})")
+                        } else if b.remaining_fraction >= 0.9995 {
+                            " (full)".to_string()
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "    {:<8} {:>5.1}% remaining ({})",
+                            "    {:<8} {:>5.1}% remaining{}",
                             b.window,
                             b.remaining_fraction * 100.0,
-                            stats::fmt_reset_countdown(&b.reset_time)
+                            reset_txt
                         );
                     }
                 }
